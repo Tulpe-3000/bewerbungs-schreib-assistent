@@ -180,12 +180,25 @@ def _split_skill_tokens(
         for _, line in entries
     )
     if not has_subsections:
-        return [
-            (line_no, token)
-            for line_no, line in entries
-            for token in (part.strip() for part in re.split(r"[,;•]", line))
-            if token
-        ]
+        result_flat: list[tuple[int, str]] = []
+        for line_no, line in entries:
+            enumeration_flat: list[str] = []
+            for token in (part.strip() for part in re.split(r"[,;•]", line)):
+                if not token:
+                    continue
+                # "Unit-, Komponenten- und Systemtests" is one enumeration, not three skills.
+                if enumeration_flat:
+                    enumeration_flat.append(token)
+                    if not token.endswith("-"):
+                        result_flat.append((line_no, ", ".join(enumeration_flat)))
+                        enumeration_flat = []
+                elif token.endswith("-"):
+                    enumeration_flat = [token]
+                else:
+                    result_flat.append((line_no, token))
+            if enumeration_flat:
+                result_flat.append((line_no, ", ".join(enumeration_flat)))
+        return [(line_no, re.sub(r"\.\s*$", "", token)) for line_no, token in result_flat if re.sub(r"\.\s*$", "", token)]
 
     groups: list[list[tuple[int, str]]] = []
     current: list[tuple[int, str]] = []
@@ -372,6 +385,7 @@ def capabilities() -> dict[str, Any]:
             "capabilities",
             "extract",
             "normalize-extracted",
+            "normalize-extraction",
             "extend-user-facts",
             "validate",
             "adopt-confirmed",
@@ -1001,12 +1015,32 @@ def _normalize_atomic(
     lines: list[str],
     engine: str = "",
     media_type: str = "",
+    line_hints: dict[int, dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    # line_hints (1-based line -> hints) come from the structured extraction
+    # (cv-extraction): skill_group, expiry_date, institution, location. They
+    # only add fields to records that the line itself already creates.
+    hints = line_hints or {}
     sections: dict[str, list[tuple[int, str]]] = {key: [] for key in SECTION_ALIASES}
     sections["other"] = []
     current = "other"
     named = False
     for line_no, line in enumerate(lines, start=1):
+        hint = hints.get(line_no, {})
+        if hint.get("section"):
+            # Structured extraction: the section is known per line; heading lines stay
+            # in the manifest (anchorable) but carry no content.
+            current = hint["section"]
+            if hint.get("heading") or re.sub(r"[:\s]+$", "", line).casefold() in DOCUMENT_TITLES:
+                continue
+            if (
+                not named
+                and current == "other"
+                and _looks_like_person_name(line)
+            ):
+                named = True
+            sections[current].append((line_no, line))
+            continue
         heading = re.sub(r"[:\s]+$", "", line).casefold()
         matched = next(
             (key for key, aliases in SECTION_ALIASES.items() if heading in aliases),
@@ -1262,6 +1296,16 @@ def _normalize_atomic(
                     start_date=_date(match.group("start")),
                     end_date=_date(match.group("end")),
                 )
+            hint = hints.get(line_no, {})
+            if collection == "certifications" and hint.get("expiry_date"):
+                values["name"] = hint.get("name", values["name"])
+                values["expiry_date"] = hint["expiry_date"]
+            if collection == "education":
+                for key in ("institution", "location", "degree"):
+                    if hint.get(key):
+                        values[key] = hint[key]
+                if hint.get("name"):
+                    values["name"] = hint["name"]
             create_record(
                 collection,
                 category,
@@ -1271,13 +1315,15 @@ def _normalize_atomic(
             )
 
     for line_no, token in _split_skill_tokens(
-        sections["skills"], structured_pdf_sidebar=media_type == "application/pdf"
+        [entry for entry in sections["skills"] if not hints.get(entry[0], {}).get("heading")],
+        structured_pdf_sidebar=media_type == "application/pdf",
     ):
+        group = hints.get(line_no, {}).get("skill_group", "")
         create_record(
             "skills",
             "skill",
-            _stable_id("skill", source_id, "skill", token),
-            {"name": token},
+            _stable_id("skill", source_id, "skill", f"{group}\0{token}" if group else token),
+            {"name": token, **({"category": group} if group else {})},
             line_no,
         )
 
@@ -1293,12 +1339,14 @@ def _normalize_atomic(
                 )
 
     for line_no, line in sections["other"]:
-        if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", line):
+        if hints.get(line_no, {}).get("contact_field") == "contact.location":
+            field = "contact.location"
+        elif re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", line):
             field = "contact.email"
         elif re.match(r"^(?:\+|00)?[\d ()/-]{7,}$", line):
             field = "contact.phone"
         elif re.search(
-            r"(?:linkedin\.com/in/|github\.com/|https?://)", line, re.IGNORECASE
+            r"(?:linkedin\.com/in/|github\.com/|https?://|\bwww\.)", line, re.IGNORECASE
         ):
             field = "contact.url"
         elif (
@@ -1403,9 +1451,12 @@ def _build_proposal(
     lines: list[str],
     engine: str,
     warnings: list[dict[str, str]],
+    normalize_as: str | None = None,
+    line_hints: dict[int, dict[str, str]] | None = None,
+    line_blocks: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     normalized, conflicts = _normalize_atomic(
-        source_id, source_sha256, lines, engine, media_type
+        source_id, source_sha256, lines, engine, normalize_as or media_type, line_hints
     )
     text_sha = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
     result = {
@@ -1444,6 +1495,11 @@ def _build_proposal(
             ],
             "warnings": warnings,
             "conflicts": conflicts,
+            **(
+                {"block_manifest": [{"line": line, "block": block} for line, block in sorted(line_blocks.items())]}
+                if line_blocks
+                else {}
+            ),
         },
         "proposal": normalized,
         "confirmation": {
@@ -1455,6 +1511,230 @@ def _build_proposal(
     if errors:
         raise ImportContractError("normalization_failed", "; ".join(errors))
     return result
+
+
+CERT_VALIDITY = re.compile(
+    r"^(?P<name>.+?)\s*\((?:gültig\s+bis|valid\s+until|bis)\s+(?P<until>(?:0?[1-9]|1[0-2])[/.]\d{4}|\d{4}(?:-(?:0?[1-9]|1[0-2]))?)\)\s*$",
+    re.IGNORECASE,
+)
+EDUCATION_INSTITUTION = re.compile(
+    r"^(?P<name>.+?)\s+(?:bei\s+der\s+|bei\s+dem\s+|bei\s+|an\s+der\s+|an\s+dem\s+|at\s+)(?P<institution>.+?)(?:\s+in\s+(?P<location>[A-ZÄÖÜ][\wäöüß.-]+(?:\s+[A-ZÄÖÜ][\wäöüß.-]+)?))?\s*$",
+    re.IGNORECASE,
+)
+EXTRACTION_SECTION_HEADINGS = {
+    "profile": "Profil",
+    "employment": "Berufserfahrung",
+    "project": "Projekte",
+    "education": "Ausbildung",
+    "skill": "Kenntnisse",
+    "certification": "Zertifikate",
+    "language": "Sprachen",
+}
+
+
+def _join_wrapped(lines: list[str]) -> str:
+    """Joins the visual lines of one block; a trailing hyphen continues the word."""
+    text = ""
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not text:
+            text = stripped
+        elif text.endswith("-") and stripped[:1].islower():
+            text = text[:-1] + stripped
+        elif text.endswith("-"):
+            text += stripped
+        else:
+            text += f" {stripped}"
+    return text
+
+
+def extraction_to_lines(extraction: dict[str, Any]) -> tuple[list[str], dict[int, dict[str, str]], dict[int, str]]:
+    """Turns cv-extraction blocks (reading order) into logical lines for the atomic normalizer.
+
+    Headings become the canonical section label so the flat normalizer opens
+    the right section; skill sub-headings become a group hint instead of a
+    line; wrapped paragraphs and list items are joined; contact and date lines
+    stay as they are. Returns lines, per-line hints and the block id per line.
+    """
+    if not isinstance(extraction, dict) or extraction.get("contract") != "cv-extraction":
+        raise ImportContractError("invalid_envelope", "cv-extraction document required")
+    pages = extraction.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ImportContractError("invalid_envelope", "cv-extraction without pages")
+    heading_sections = {
+        item.get("block"): item.get("section", "unknown")
+        for item in extraction.get("headings", [])
+        if isinstance(item, dict)
+    }
+    lines: list[str] = []
+    hints: dict[int, dict[str, str]] = {}
+    blocks_by_line: dict[int, str] = {}
+    section = "unknown"
+    group = ""
+    contact_label = ""
+    opened: set[str] = set()
+    flat_section = {"employment": "experience", "project": "projects", "education": "education", "skill": "skills",
+                    "certification": "certifications", "language": "languages"}
+
+    def flat(current: str) -> str:
+        return flat_section.get(current, "other")
+    continuation_end = re.compile(r"(?:\b(?:bei|der|dem|den|des|in|im|an|am|und|für|mit|von|zu|zur|zum|the|at|of|for)|[-/,])$", re.IGNORECASE)
+
+    def emit(text: str, block_id: str, hint: dict[str, str] | None = None, *, heading: bool = False) -> None:
+        value = re.sub(r"\s+", " ", text).strip()
+        if not value:
+            return
+        lines.append(value[:MAX_TEXT_CHARS])
+        number = len(lines)
+        blocks_by_line[number] = block_id
+        merged = {**(hint or {}), "section": flat(section)}
+        if heading:
+            merged["heading"] = "1"
+        hints[number] = merged
+
+    for page in pages:
+        for block in page.get("blocks", []):
+            block_id = str(block.get("id", ""))
+            kind = block.get("kind", "paragraph")
+            texts = [str(item) for item in block.get("lines", []) if isinstance(item, str)]
+            if not texts:
+                continue
+            if kind == "heading":
+                target = heading_sections.get(block_id, "unknown")
+                label = texts[0].strip()
+                if target == "skill" and section == "skill":
+                    group = label  # sub-group inside the skills section; stays anchorable as a heading line
+                    emit(label, block_id, heading=True)
+                    continue
+                if target in EXTRACTION_SECTION_HEADINGS:
+                    section = target
+                    group = label if target == "skill" and re.sub(r"[:\s]+$", "", label).casefold() not in SECTION_ALIASES["skills"] else ""
+                    emit(label, block_id, heading=True)
+                    opened.add(target)
+                    continue
+                if target == "contact":
+                    section = "contact"
+                    group = ""
+                    contact_label = re.sub(r"[:\s]+$", "", label).casefold()
+                    emit(label, block_id, heading=True)
+                    continue
+                section = "unknown" if target == "unknown" else target
+                group = ""
+                # Unknown headings (candidate name, document title) stay content: the name detection needs them.
+                emit(label, block_id, heading=target != "unknown")
+                continue
+            if kind == "date-line":
+                for text in texts:
+                    emit(text, block_id)
+                continue
+            if kind == "contact" or section == "contact":
+                if contact_label in {"adresse", "anschrift", "wohnort", "address"} and kind != "contact":
+                    emit(", ".join(text.strip() for text in texts if text.strip()), block_id, {"contact_field": "contact.location"})
+                    continue
+                for text in texts:
+                    cleaned = re.sub(r"^(?:homepage|web|website|url|internet)\s*:\s*", "", text.strip(), flags=re.IGNORECASE)
+                    emit(cleaned, block_id)
+                continue
+            if section in {"certification", "language"} and kind != "list-item":
+                # One entry per visual line; only a hyphenated word wraps.
+                pending = ""
+                for text in texts:
+                    stripped = text.strip()
+                    if pending:
+                        stripped = pending + stripped
+                        pending = ""
+                    if stripped.endswith("-") and stripped[:-1].strip():
+                        pending = stripped[:-1]
+                        continue
+                    hint_line: dict[str, str] = {}
+                    match = CERT_VALIDITY.match(stripped) if section == "certification" else None
+                    if match:
+                        hint_line["name"] = match.group("name").strip()
+                        hint_line["expiry_date"] = _date(match.group("until"))
+                    emit(stripped, block_id, hint_line)
+                if pending:
+                    emit(pending, block_id)
+                continue
+            joined = _join_wrapped(texts)
+            # A wrapped entry continues the previous line ("… bei der" / "Firma …") in prose sections.
+            if kind == "paragraph" and section in {"employment", "education", "project"} and lines and not DATE_RANGE.match(joined) \
+                    and not BULLET_START.match(joined) and (continuation_end.search(lines[-1]) or joined[:1].islower()
+                                                            or (DATE_RANGE.match(lines[-1]) and len(joined.split()) <= 8 and not re.search(r"[.!?:]$", lines[-1]))):
+                previous_no = len(lines)
+                lines[-1] = f"{lines[-1]} {joined}"[:MAX_TEXT_CHARS]
+                if section == "education":
+                    body = lines[-1]
+                    date = DATE_RANGE.match(body)
+                    if date:
+                        body = date.group("body")
+                    match = EDUCATION_INSTITUTION.match(body)
+                    if match:
+                        hints[previous_no] = {**hints.get(previous_no, {}), "name": match.group("name").strip(), "institution": match.group("institution").strip(),
+                                              **({"location": match.group("location").strip()} if match.group("location") else {})}
+                continue
+            hint: dict[str, str] = {}
+            if section == "skill" and group:
+                hint["skill_group"] = group
+            if section == "certification":
+                match = CERT_VALIDITY.match(joined)
+                if match:
+                    hint["name"] = match.group("name").strip()
+                    hint["expiry_date"] = _date(match.group("until"))
+            if section == "education":
+                body = joined
+                date = DATE_RANGE.match(joined)
+                if date:
+                    body = date.group("body")
+                match = EDUCATION_INSTITUTION.match(body)
+                if match:
+                    hint["name"] = match.group("name").strip()
+                    hint["institution"] = match.group("institution").strip()
+                    if match.group("location"):
+                        hint["location"] = match.group("location").strip()
+            if kind == "list-item":
+                emit(joined if BULLET_START.match(joined) else f"• {joined}", block_id, hint)
+            else:
+                emit(joined, block_id, hint)
+    if not lines:
+        raise ImportContractError("extracted_text_empty", "cv-extraction contains no text")
+    return lines, hints, blocks_by_line
+
+
+def normalize_extraction_document(
+    extraction: dict[str, Any], *, media_type: str, byte_size: int, file_name: str = ""
+) -> dict[str, Any]:
+    if isinstance(extraction, dict) and extraction.get("contract") != "cv-extraction" and isinstance(extraction.get("extraction"), dict):
+        extraction = extraction["extraction"]
+    source = extraction.get("source") if isinstance(extraction, dict) else None
+    sha256 = str(source.get("sha256", "")) if isinstance(source, dict) else ""
+    if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+        raise ImportContractError("invalid_envelope", "cv-extraction without source sha256")
+    if media_type not in ALLOWED_MEDIA_TYPES.values() and media_type not in {"image/png", "image/jpeg", "text/plain"}:
+        raise ImportContractError("invalid_envelope", "unsupported media type")
+    lines, hints, blocks = extraction_to_lines(extraction)
+    kind = str(source.get("kind", "text-layer")) if isinstance(source, dict) else "text-layer"
+    engine = f"cv-extraction/{extraction.get('contractVersion', '1.0')} {kind}"
+    warnings = [
+        {"code": "extraction_warning", "detail": str(item)[:500]}
+        for item in (extraction.get("warnings") or [])[:100]
+    ]
+    result = _build_proposal(
+        source_id=f"source-cv-{sha256[:16]}",
+        source_sha256=sha256,
+        byte_size=byte_size,
+        media_type=media_type if media_type in ALLOWED_MEDIA_TYPES.values() else "text/html",
+        lines=lines,
+        engine=engine,
+        warnings=warnings,
+        normalize_as="text/html",
+        line_hints=hints,
+        line_blocks=blocks,
+    )
+    return result
+
+
 
 
 def normalize_extracted_envelope(envelope: Any) -> dict[str, Any]:
@@ -4675,6 +4955,13 @@ def main() -> int:
     extract.add_argument("--output", required=True)
     extract.add_argument("--html-output")
     normalize = commands.add_parser("normalize-extracted")
+    normalize_extraction = commands.add_parser("normalize-extraction", help="cv-extraction (layout blocks) -> proposal")
+    normalize_extraction.add_argument("--extraction", required=True, help="cv-extraction JSON path or - for stdin")
+    normalize_extraction.add_argument("--media-type", required=True)
+    normalize_extraction.add_argument("--byte-size", type=int, required=True)
+    normalize_extraction.add_argument("--file-name", default="")
+    normalize_extraction.add_argument("--output", required=True)
+    normalize_extraction.add_argument("--html-output")
     normalize.add_argument("--extracted-envelope", required=True)
     normalize.add_argument("--output", required=True)
     normalize.add_argument("--html-output")
@@ -4735,6 +5022,20 @@ def main() -> int:
                 "requires_confirmation": True,
                 "html_created": bool(args.html_output),
             }
+        elif args.command == "normalize-extraction":
+            extraction_text = (
+                _read_stdin_utf8() if args.extraction == "-" else Path(args.extraction).read_text(encoding="utf-8")
+            )
+            proposal = normalize_extraction_document(
+                _load_contract_json(extraction_text), media_type=args.media_type, byte_size=args.byte_size, file_name=args.file_name
+            )
+            if args.html_output:
+                _write_text_atomic(Path(args.html_output), _render_review_html(proposal))
+            if args.output == "-":
+                _write_stdout_json(proposal)
+                return 0
+            _write_yaml_atomic(Path(args.output), proposal)
+
         elif args.command == "normalize-extracted":
             envelope_text = (
                 _read_stdin_utf8()
