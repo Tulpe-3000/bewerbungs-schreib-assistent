@@ -1,0 +1,137 @@
+{
+  "$schema": "../todo.track.schema.json",
+  "version": 1,
+  "owner": "bewerbungs-schreib-assistent",
+  "track": "cv-layout-extraction",
+  "created": "2026-11-04",
+  "updated": "2026-11-04",
+  "purpose": "Deterministische CV-Layout-/OCR-Erfassung (Vertrag cv-extraction 1.0) als Submodule-Release bereitstellen: Woerter->Zeilen->Bloecke->Spalten->Lesereihenfolge aus Textschicht und lokaler OCR, ohne Fakteninterpretation und ohne persistente Originale.",
+  "goal": "cv_layout.py und der normalize-extraction-Pfad sind versioniert, begrenzt und getestet; cv_import_contract.py validiert Layout-Bloecke und liefert Line-Hints.",
+  "status_scale": [
+    "todo",
+    "in_progress",
+    "partial",
+    "blocked",
+    "done"
+  ],
+  "priority_scale": [
+    "low",
+    "medium",
+    "high"
+  ],
+  "risk_scale": [
+    "low",
+    "medium",
+    "high"
+  ],
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "Parser und Vertrag",
+      "task_ids": [
+        "CVL-001",
+        "CVL-002",
+        "CVL-003"
+      ],
+      "status": "done"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "CVL-001",
+      "title": "cv_layout.py: bbox-/TSV-Parser mit Limits und CLI",
+      "status": "done",
+      "priority": "high",
+      "risk": "medium",
+      "progress_percent": 100,
+      "acceptance_criteria": [
+        "Seiten, Woerter, Zeilen, Bloecke, Spalten und Lesereihenfolge deterministisch aus pdftotext -bbox-layout und tesseract TSV; Blockarten inkl. Ueberschriften und Datumzeilen.",
+        "Grenzen: 30 Seiten, 400 Bloecke/Seite, 2000 Zeichen/Zeile, Tool-Timeouts; nichts verlaesst den Prozess ausser der JSON-Ausgabe nach --output."
+      ],
+      "verification_evidence": [
+        "Submodule-Tests 117 OK (u.a. Zweispalter-Layout, TSV-Parsing), Exit 0",
+        "Commit fb2dd0d"
+      ]
+    },
+    {
+      "id": "CVL-002",
+      "title": "cv_import_contract.py: normalize-extraction und Line-Hints",
+      "status": "done",
+      "priority": "high",
+      "risk": "medium",
+      "progress_percent": 100,
+      "acceptance_criteria": [
+        "normalize-extraction wandle cv-extraction in den bestehenden Vorschlagsvertrag um; block_manifest je Zeile bleibt pruefbar.",
+        "Line-Hints (Sektion, Skill-Gruppen, Ablaufdaten, Institution, Ort) ergaenzen nur bereits existierende Datensaetze; Anker bleiben exakt."
+      ],
+      "verification_evidence": [
+        "test_cv_layout.py: extraction_to_lines/normalize_extraction gruen",
+        "Commit fb2dd0d (inkl. Enumerations-Join-Fix)"
+      ]
+    },
+    {
+      "id": "CVL-003",
+      "title": "Submodule-Tests ohne Personendaten",
+      "status": "done",
+      "priority": "medium",
+      "risk": "low",
+      "progress_percent": 100,
+      "acceptance_criteria": [
+        "Synthetische Fixtures decken Mehrspalten-Lesereihenfolge, Datum-/Stationszuordnung, Wortumbrueche und Bounds ab; keine echten personenbezogenen Daten."
+      ],
+      "verification_evidence": [
+        "tests/test_cv_layout.py: 5 Tests gruen",
+        "unittest discover: 117 Tests OK"
+      ]
+    }
+  ],
+  "critical_path_tasks": [
+    "CVL-001",
+    "CVL-002"
+  ],
+  "tasks_status_summary": {
+    "total": 3,
+    "by_status": {
+      "todo": 0,
+      "in_progress": 0,
+      "partial": 0,
+      "blocked": 0,
+      "done": 3
+    },
+    "progress_percent_done": 100,
+    "by_priority": {
+      "high": 2,
+      "medium": 1,
+      "low": 0
+    },
+    "by_risk": {
+      "high": 0,
+      "medium": 2,
+      "low": 1
+    },
+    "critical_path": {
+      "total": 2,
+      "done": 2,
+      "remaining": 0
+    },
+    "milestones": {
+      "total": 1,
+      "todo": 0,
+      "in_progress": 0,
+      "blocked": 0,
+      "done": 1
+    }
+  },
+  "progress_summary": {
+    "state": "done",
+    "todo_remaining": 0,
+    "in_progress": 0,
+    "partial": 0,
+    "blocked": 0,
+    "done": 3
+  },
+  "summary_notes": [
+    "Keine persistente Original-/Bildablage; Layout ist Datenmaterial, keine Evidenzfreigabe.",
+    "Ergaenzend im Root-Repository: cv-extraction.schema.json, Adapter/Import und Browser-E2E (Root-Todo cv-layout-ocr-integration)."
+  ]
+}
