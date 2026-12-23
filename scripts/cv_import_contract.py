@@ -396,6 +396,7 @@ def capabilities() -> dict[str, Any]:
             "restore-profile-snapshot",
             "recovery-status",
             "validate-ai-structure",
+            "prune-ai-structure",
             "apply-ai-structure",
             "materialize-ai-structure",
         ],
@@ -2852,6 +2853,157 @@ def _validate_provider_ai_proposal(
     }
 
 
+SOURCE_MISMATCH_CODES = {"out_of_source_value", "unsupported_source_span"}
+PRUNED_SOURCE_QUESTION = (
+    "Der Vorschlag stand nicht wortgetreu im Lebenslauf und wurde verworfen. "
+    "Bitte selbst prüfen und bei Bedarf ergänzen."
+)
+
+
+def _source_backed(lines: list[str], value: Any, anchor: Any, path: str) -> bool:
+    """True unless the value demonstrably is not its exact source span.
+
+    Only source mismatches count as "not backed"; any other defect is left for the
+    strict validator so pruning can never hide a structural contract violation.
+    """
+    if not isinstance(value, str) or not value:
+        return True
+    try:
+        _canonical, extracted = _canonicalize_ai_anchor(lines, anchor, value, path)
+    except ImportContractError as exc:
+        if exc.code in SOURCE_MISMATCH_CODES:
+            return False
+        return True
+    return value == extracted
+
+
+def _prune_ai_field(
+    raw: Any, lines: list[str], path: str, discarded: list[str]
+) -> tuple[Any, bool]:
+    """Drop unbacked alternatives; turn an unbacked primary value into an open question.
+
+    Returns the pruned field and whether its primary value had to be removed.
+    """
+    if not isinstance(raw, dict):
+        return raw, False
+    field = copy.deepcopy(raw)
+    alternatives = field.get("alternatives")
+    if isinstance(alternatives, list):
+        kept = []
+        for index, item in enumerate(alternatives):
+            if isinstance(item, dict) and not _source_backed(
+                lines, item.get("value"), item.get("source_anchor"),
+                f"{path}.alternatives[{index}].source_anchor",
+            ):
+                discarded.append(f"{path}.alternatives[{index}]")
+                continue
+            kept.append(item)
+        field["alternatives"] = kept
+    if field.get("value") is not None and not _source_backed(
+        lines, field.get("value"), field.get("source_anchor"), f"{path}.source_anchor"
+    ):
+        discarded.append(path)
+        questions = field.get("questions") if isinstance(field.get("questions"), list) else []
+        field["value"] = None
+        field["source_anchor"] = None
+        field["confidence"] = 0
+        field["questions"] = [*questions[: MAX_AI_QUESTIONS - 1], PRUNED_SOURCE_QUESTION]
+        return field, True
+    return field, False
+
+
+def _has_candidate(field: Any) -> bool:
+    return isinstance(field, dict) and (
+        field.get("value") is not None or bool(field.get("alternatives"))
+    )
+
+
+def prune_ai_structure_request(request_data: Any) -> dict[str, Any]:
+    """Remove only those AI candidates whose value is not its exact source span.
+
+    The result is a provider proposal of the unchanged contract; it still has to pass
+    validate-ai-structure. Nothing is loosened: a remaining value must match its quote
+    character for character, exactly as before. A single unbacked value no longer
+    discards the whole answer; it becomes an open question or is dropped from a list.
+    """
+    request = _require_exact_keys(
+        request_data,
+        {"contract", "contract_version", "base_proposal", "expected_proposal_sha256", "ai_proposal"},
+        "request",
+        code="invalid_request",
+    )
+    if (
+        request["contract"] != AI_VALIDATION_REQUEST_CONTRACT
+        or request["contract_version"] != AI_STRUCTURE_CONTRACT_VERSION
+    ):
+        raise ImportContractError("invalid_request", "Unsupported AI validation request contract")
+    _base, lines, _binding = _validate_ai_base(
+        request["base_proposal"], request["expected_proposal_sha256"]
+    )
+    proposal = copy.deepcopy(request["ai_proposal"])
+    discarded: list[str] = []
+    if isinstance(proposal, dict):
+        sections = proposal.get("sections")
+        if isinstance(sections, list):
+            for index, section in enumerate(sections):
+                if isinstance(section, dict) and "heading" in section:
+                    section["heading"], _ = _prune_ai_field(
+                        section["heading"], lines, f"ai_proposal.sections[{index}].heading", discarded
+                    )
+        for collection in ("employment", "education", "projects", "languages"):
+            records = proposal.get(collection)
+            if not isinstance(records, list):
+                continue
+            kept_records = []
+            for index, record in enumerate(records):
+                if not isinstance(record, dict):
+                    kept_records.append(record)
+                    continue
+                path = f"ai_proposal.{collection}[{index}]"
+                for name in AI_BLOCK_FIELDS.get(collection, ()):
+                    if name not in record:
+                        continue
+                    if name in AI_LIST_FIELDS and isinstance(record[name], list):
+                        items = []
+                        for item_index, item in enumerate(record[name]):
+                            pruned, emptied = _prune_ai_field(
+                                item, lines, f"{path}.{name}[{item_index}]", discarded
+                            )
+                            if emptied and not _has_candidate(pruned):
+                                continue
+                            items.append(pruned)
+                        record[name] = items
+                    else:
+                        record[name], _ = _prune_ai_field(record[name], lines, f"{path}.{name}", discarded)
+                fields = [
+                    record[name] for name in AI_BLOCK_FIELDS.get(collection, ()) if name in record
+                ]
+                flat = [
+                    item for field in fields
+                    for item in (field if isinstance(field, list) else [field])
+                ]
+                if not any(_has_candidate(item) for item in flat):
+                    discarded.append(f"{path} (ohne belegte Angabe)")
+                    continue
+                kept_records.append(record)
+            proposal[collection] = kept_records
+        skills = proposal.get("skills")
+        if isinstance(skills, list):
+            kept_skills = []
+            for index, skill in enumerate(skills):
+                pruned, emptied = _prune_ai_field(skill, lines, f"ai_proposal.skills[{index}]", discarded)
+                if emptied and not _has_candidate(pruned):
+                    continue
+                kept_skills.append(pruned)
+            proposal["skills"] = kept_skills
+    return {
+        "contract": "pruned-ai-cv-structure-proposal",
+        "contract_version": AI_STRUCTURE_CONTRACT_VERSION,
+        "ai_proposal": proposal,
+        "discarded": discarded,
+    }
+
+
 def validate_ai_structure_request(request_data: Any) -> dict[str, Any]:
     request = _require_exact_keys(
         request_data,
@@ -3196,6 +3348,9 @@ def _materialization_base(
         "line_manifest",
         "warnings",
     )
+    # Optional layout block index (cv_layout); the AI version must keep the base
+    # extraction byte-identical, so it is carried over whenever the base has it.
+    optional_extraction_keys = ("block_manifest",)
     retained_sources = [
         item for item in base["sources"] if item["id"] in preserved_source_ids
     ]
@@ -3225,7 +3380,7 @@ def _materialization_base(
         "extraction": {
             **{
                 key: copy.deepcopy(base["extraction"][key])
-                for key in extraction_keys
+                for key in (*extraction_keys, *optional_extraction_keys)
                 if key in base["extraction"]
             },
             "conflicts": copy.deepcopy(validated_ai_conflicts),
@@ -4998,6 +5153,8 @@ def main() -> int:
     recovery.add_argument("--candidate", required=True)
     validate_ai = commands.add_parser("validate-ai-structure")
     validate_ai.add_argument("--request", required=True)
+    prune_ai = commands.add_parser("prune-ai-structure")
+    prune_ai.add_argument("--request", required=True)
     apply_ai = commands.add_parser("apply-ai-structure")
     apply_ai.add_argument("--request", required=True)
     apply_ai.add_argument("--output", required=True)
@@ -5080,6 +5237,13 @@ def main() -> int:
             result = {"valid": not errors, "errors": errors}
             _write_stdout_json(result, pretty=True)
             return 0 if not errors else 2
+        elif args.command == "prune-ai-structure":
+            request_text = (
+                _read_stdin_utf8()
+                if args.request == "-"
+                else Path(args.request).read_text(encoding="utf-8")
+            )
+            result = prune_ai_structure_request(_load_contract_json(request_text))
         elif args.command == "validate-ai-structure":
             request_text = (
                 _read_stdin_utf8()
